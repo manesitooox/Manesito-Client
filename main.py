@@ -1,5 +1,5 @@
 """
-Manesito Client 0.3.0
+Manesito Client 0.3.2
 Interfaz de escritorio inspirada en la distribución visual mostrada por el usuario.
 Esta versión implementa navegación, ajustes locales, importación de skins y actualizaciones desde GitHub
 y protección de "Mis archivos". Todavía no instala ni ejecuta Minecraft.
