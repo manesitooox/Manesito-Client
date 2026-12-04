@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Manesito Client"
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 # Configura estos dos valores cuando crees el repositorio público en GitHub.
 GITHUB_OWNER = "manesitooox"
 GITHUB_REPO = "Manesito-Client"
