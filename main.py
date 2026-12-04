@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Manesito Client"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 # Configura estos dos valores cuando crees el repositorio público en GitHub.
 GITHUB_OWNER = "manesitooox"
 GITHUB_REPO = "Manesito-Client"
@@ -140,6 +140,7 @@ class ManesitoWindow(QMainWindow):
         self.resize(1366, 768)
         self.setMinimumSize(1050, 680)
         self.nav_buttons = []
+        self.available_update = None
         self.build_ui()
         self.apply_style()
         self.sync_controls()
@@ -338,7 +339,8 @@ class ManesitoWindow(QMainWindow):
         self.update_status = QLabel(f"Manesito Client {APP_VERSION} · actualizaciones de GitHub")
         self.update_status.setObjectName("muted")
         update_row.addWidget(self.update_status, 1)
-        self.update_button = self.make_button("COMPROBAR ACTUALIZACIONES", "outlineButton", self.check_for_updates)
+        self.update_button = self.make_button("INSTALAR ACTUALIZACIÓN", "outlineButton", self.install_available_update)
+        self.update_button.hide()
         update_row.addWidget(self.update_button)
         layout.addLayout(update_row)
         layout.addStretch(1)
@@ -650,36 +652,60 @@ class ManesitoWindow(QMainWindow):
             return (0,)
 
     def check_for_updates(self):
-        if not GITHUB_OWNER.strip():
-            self.update_status.setText("No se pudo configurar el servidor de actualizaciones")
-            QMessageBox.information(self, "Configurar GitHub", "Las actualizaciones de GitHub no están configuradas.")
-            return
-        self.update_button.setEnabled(False)
-        self.update_button.setText("BUSCANDO...")
-        QApplication.processEvents()
+        """Comprueba GitHub al iniciar y solo muestra el botón si hay una versión nueva."""
+        self.update_button.hide()
+        self.available_update = None
+        self.update_status.setText(f"Manesito Client {APP_VERSION} · buscando actualizaciones...")
         try:
             release = self.github_latest_release()
             latest = release.get("tag_name", "").lstrip("vV")
             if not latest:
                 raise RuntimeError("La publicación más reciente no tiene una etiqueta de versión (tag).")
+
             if self.version_tuple(latest) <= self.version_tuple(APP_VERSION):
                 self.update_status.setText(f"Manesito Client {APP_VERSION} · estás actualizado")
-                QMessageBox.information(self, "Sin actualizaciones", "Ya tienes la versión más reciente de Manesito Client.")
                 return
+
             asset = next((a for a in release.get("assets", []) if a.get("name") == UPDATE_ASSET_NAME), None)
             if not asset:
-                raise RuntimeError(f"GitHub detectó la versión {latest}, pero falta el archivo {UPDATE_ASSET_NAME} en sus archivos adjuntos.")
-            answer = QMessageBox.question(self, "Actualización disponible", f"Hay una nueva versión: {latest}.\n\n¿Quieres descargarla e instalarla ahora?", QMessageBox.Yes | QMessageBox.No)
-            if answer == QMessageBox.Yes:
-                self.download_and_apply_update(asset["browser_download_url"], latest)
-            else:
-                self.update_status.setText(f"Actualización disponible: {latest}")
+                raise RuntimeError(
+                    f"GitHub detectó la versión {latest}, pero falta el archivo "
+                    f"{UPDATE_ASSET_NAME} en los archivos adjuntos de esa publicación."
+                )
+
+            self.available_update = {
+                "version": latest,
+                "url": asset["browser_download_url"]
+            }
+            self.update_status.setText(
+                f"¡Actualización disponible! Manesito Client {latest}"
+            )
+            self.update_button.setText(f"INSTALAR ACTUALIZACIÓN {latest}")
+            self.update_button.show()
         except Exception as exc:
-            self.update_status.setText("No se pudo comprobar GitHub")
+            self.update_status.setText("No se pudo comprobar GitHub; se volverá a intentar al abrir el launcher.")
+            self.available_update = None
+            self.update_button.hide()
+            print(f"[Manesito Client] Error al comprobar actualizaciones: {exc}")
+
+    def install_available_update(self):
+        """Instala la actualización que ya fue detectada por el comprobador."""
+        if not self.available_update:
+            self.update_button.hide()
+            return
+        version = self.available_update["version"]
+        url = self.available_update["url"]
+        self.update_button.setEnabled(False)
+        self.update_button.setText("DESCARGANDO...")
+        self.update_status.setText(f"Descargando Manesito Client {version}...")
+        QApplication.processEvents()
+        try:
+            self.download_and_apply_update(url, version)
+        except Exception as exc:
+            self.update_status.setText("No se pudo instalar la actualización.")
             QMessageBox.warning(self, "Actualizador", str(exc))
-        finally:
             self.update_button.setEnabled(True)
-            self.update_button.setText("COMPROBAR ACTUALIZACIONES")
+            self.update_button.setText(f"REINTENTAR ACTUALIZACIÓN {version}")
 
     def download_and_apply_update(self, download_url, latest):
         self.update_status.setText(f"Descargando Manesito Client {latest}...")
