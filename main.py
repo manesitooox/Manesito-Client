@@ -28,6 +28,48 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "Manesito Client"
 APP_VERSION = "0.3.2"
+MANESITO_API_URL = "http://127.0.0.1:8000"
+def manesito_api_request(path, method="GET", data=None, token=None):
+    url = MANESITO_API_URL.rstrip("/") + path
+
+    headers = {
+        "Accept": "application/json"
+    }
+
+    body = None
+
+    if data is not None:
+        body = json.dumps(data).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers=headers,
+        method=method
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    except urllib.error.HTTPError as error:
+        try:
+            detail = json.loads(error.read().decode("utf-8"))
+        except Exception:
+            detail = {"detail": "Error de comunicación con Manesito Auth."}
+
+        raise RuntimeError(
+            detail.get("detail", "Error de autenticación.")
+        ) from None
+
+    except urllib.error.URLError:
+        raise RuntimeError(
+            "No se pudo conectar con Manesito Auth."
+        ) from None
 # Configura estos dos valores cuando crees el repositorio público en GitHub.
 GITHUB_OWNER = "manesitooox"
 GITHUB_REPO = "Manesito-Client"
