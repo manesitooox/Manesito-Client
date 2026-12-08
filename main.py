@@ -1,5 +1,5 @@
 """
-Manesito Client 0.3.2
+Manesito Client 0.3.3
 Interfaz de escritorio inspirada en la distribución visual mostrada por el usuario.
 Esta versión implementa navegación, ajustes locales, importación de skins y actualizaciones desde GitHub
 y protección de "Mis archivos". Todavía no instala ni ejecuta Minecraft.
@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Manesito Client"
-APP_VERSION = "0.3.2"
+APP_VERSION = "0.3.3"
 MANESITO_API_URL = "http://127.0.0.1:8000"
 def manesito_api_request(path, method="GET", data=None, token=None):
     url = MANESITO_API_URL.rstrip("/") + path
@@ -93,7 +93,7 @@ def manesito_api_request(path, method="GET", data=None, token=None):
 # Configura estos dos valores cuando crees el repositorio público en GitHub.
 GITHUB_OWNER = "manesitooox"
 GITHUB_REPO = "Manesito-Client"
-MINECRAFT_VERSION = "1.20.1"
+MINECRAFT_VERSION = "1.16.5"
 UPDATE_ASSET_NAME = "Manesito-Client-Windows.zip"
 MODPACKS_CATALOG_URL = "https://raw.githubusercontent.com/manesitooox/Manesito-Modpacks/main/catalog.json"
 FORGE_1165_36234_INSTALLER_URL = (
