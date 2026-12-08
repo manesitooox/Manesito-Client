@@ -9,15 +9,35 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
+import re
 import sys
 import tempfile
 import urllib.request
 import urllib.error
 import zipfile
-from pathlib import Path
+import ctypes
+from pathlib import Path, PurePosixPath
 
-from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QFont, QPixmap
+# Rutas de bibliotecas nativas de Qt para Windows
+QT_DLL_HANDLES = []
+
+import PySide6
+
+PYSIDE6_DIR = Path(PySide6.__file__).resolve().parent
+
+for qt_directory in (
+    PYSIDE6_DIR,
+    PYSIDE6_DIR / "lib",
+    PYSIDE6_DIR / "bin",
+):
+    if qt_directory.is_dir():
+        QT_DLL_HANDLES.append(
+            os.add_dll_directory(str(qt_directory))
+        )
+
+from PySide6.QtCore import Qt, QSize, QTimer, QThread, Signal
+from PySide6.QtGui import QFont, QPixmap, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QGridLayout, QLineEdit, QComboBox,
@@ -75,6 +95,12 @@ GITHUB_OWNER = "manesitooox"
 GITHUB_REPO = "Manesito-Client"
 MINECRAFT_VERSION = "1.20.1"
 UPDATE_ASSET_NAME = "Manesito-Client-Windows.zip"
+MODPACKS_CATALOG_URL = "https://raw.githubusercontent.com/manesitooox/Manesito-Modpacks/main/catalog.json"
+FORGE_1165_36234_INSTALLER_URL = (
+    "https://maven.minecraftforge.net/net/minecraftforge/forge/"
+    "1.16.5-36.2.34/forge-1.16.5-36.2.34-installer.jar"
+)
+FORGE_1165_36234_INSTALLER_SHA1 = "ab306b654c44d659ce69da5d4f87590b66dc91e8"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "ManesitoClient"
 CONFIG_FILE = APP_DIR / "config.json"
 SKINS_DIR = APP_DIR / "skins"
@@ -139,6 +165,54 @@ class PasswordDialog(QDialog):
         self.setWindowTitle("Configurar clave" if setup else "Acceso protegido")
         self.setMinimumWidth(390)
         self.setModal(True)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0b1711;
+                color: #e8eee9;
+            }
+
+            QLabel {
+                color: #e8eee9;
+                font-size: 10pt;
+            }
+
+            QLabel#dialogTitle {
+                color: #e8eee9;
+                font-size: 13pt;
+                font-weight: bold;
+            }
+
+            QLabel#muted {
+                color: #a8b8ad;
+            }
+
+            QLineEdit {
+                background-color: #07110c;
+                color: #e8eee9;
+                border: 1px solid #294536;
+                border-radius: 5px;
+                padding: 10px;
+                selection-background-color: #e34b45;
+            }
+
+            QLineEdit:focus {
+                border: 1px solid #e34b45;
+            }
+
+            QPushButton {
+                background-color: #e34b45;
+                color: white;
+                border: none;
+                border-radius: 5px;
+                padding: 8px 22px;
+                min-width: 75px;
+            }
+
+            QPushButton:hover {
+                background-color: #f05b54;
+            }
+        """)
+
         layout = QVBoxLayout(self)
         title = QLabel("CREAR CLAVE DE ACCESO" if setup else "MIS ARCHIVOS")
         title.setObjectName("dialogTitle")
@@ -166,23 +240,294 @@ class PasswordDialog(QDialog):
 
     def validate(self):
         value = self.password.text()
+
         if len(value) < 6:
-            QMessageBox.warning(self, "Clave demasiado corta", "Utiliza al menos 6 caracteres.")
+            QMessageBox.warning(
+                self,
+                "Clave demasiado corta",
+                "Utiliza al menos 6 caracteres."
+            )
             return
+
         if self.setup and value != self.confirm.text():
-            QMessageBox.warning(self, "Las claves no coinciden", "Vuelve a escribir la misma clave en ambos campos.")
+            QMessageBox.warning(
+                self,
+                "Las claves no coinciden",
+                "Vuelve a escribir la misma clave en ambos campos."
+            )
             return
+
         self.accept()
+
+class ModpackInstallWorker(QThread):
+    progress = Signal(str)
+    succeeded = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, modpack, instance_dir, java_path):
+        super().__init__()
+        self.modpack = dict(modpack)
+        self.instance_dir = Path(instance_dir)
+        self.java_path = java_path or ""
+
+    @staticmethod
+    def _download(url, destination, timeout=60):
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Manesito-Client/0.3.2", "Accept": "*/*"}
+        )
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_suffix(destination.suffix + ".part")
+        digest_sha256 = hashlib.sha256()
+        digest_sha1 = hashlib.sha1()
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            with temporary.open("wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    digest_sha256.update(chunk)
+                    digest_sha1.update(chunk)
+        temporary.replace(destination)
+        return digest_sha256.hexdigest(), digest_sha1.hexdigest()
+
+
+def _find_java8(self):
+    candidates = []
+
+    # Primero comprobamos la ruta configurada manualmente.
+    if self.java_path:
+        candidates.append(Path(self.java_path.strip()))
+
+    # Buscamos instalaciones de Java 8 de Eclipse Adoptium.
+    adoptium_dir = Path("C:/Program Files/Eclipse Adoptium")
+    if adoptium_dir.exists():
+        for java in sorted(adoptium_dir.glob("jdk-8*/bin/java.exe")):
+            candidates.append(java)
+
+    # Otras ubicaciones habituales de Java 8.
+    java_dir = Path("C:/Program Files/Java")
+    if java_dir.exists():
+        for java in sorted(java_dir.glob("*/bin/java.exe")):
+            candidates.append(java)
+
+    # Java disponible en PATH.
+    path_java = shutil.which("java")
+    if path_java:
+        candidates.append(Path(path_java))
+
+    checked = set()
+
+    for java in candidates:
+        if java.name.lower() == "javaw.exe":
+            java = java.with_name("java.exe")
+
+        java_key = str(java).lower()
+        if java_key in checked:
+            continue
+        checked.add(java_key)
+
+        if not java.exists() and not shutil.which(str(java)):
+            continue
+
+        try:
+            result = subprocess.run(
+                [str(java), "-version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False
+            )
+        except Exception:
+            continue
+
+        version_text = (result.stdout or "") + "\n" + (result.stderr or "")
+        match = re.search(
+            r'version\s+"(?:1\.)?(\d+)',
+            version_text,
+            re.IGNORECASE
+        )
+
+        if match and int(match.group(1)) == 8:
+            return str(java)
+
+    raise RuntimeError(
+        "No encontramos una instalación válida de Java 8 de 64 bits. "
+        "Instálala o comprueba su ubicación."
+    )
+
+    @staticmethod
+    def _safe_extract_overrides(archive, game_dir):
+        game_root = Path(game_dir).resolve()
+        extracted = 0
+        with zipfile.ZipFile(archive, "r") as zf:
+            for info in zf.infolist():
+                name = info.filename.replace("\\", "/")
+                if name == "manifest.json":
+                    continue
+                if not name.startswith("overrides/"):
+                    continue
+                relative = PurePosixPath(name).parts[1:]
+                if not relative or any(part in ("", ".", "..") for part in relative):
+                    raise RuntimeError("El ZIP contiene una ruta de archivos no segura.")
+                target = game_root.joinpath(*relative).resolve()
+                if target != game_root and game_root not in target.parents:
+                    raise RuntimeError("El ZIP intenta escribir fuera de la instancia.")
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+                extracted += 1
+        return extracted
+
+    def run(self):
+        try:
+            self.progress.emit("Comprobando Java 8 para Minecraft 1.16.5...")
+            java = self._find_java8()
+
+            manifest_url = self.modpack.get("manifest_url", "")
+            if not isinstance(manifest_url, str) or not manifest_url.startswith(
+                "https://raw.githubusercontent.com/manesitooox/Manesito-Modpacks/"
+            ):
+                raise RuntimeError("La URL del manifiesto no pertenece al repositorio oficial de Manesito.")
+
+            self.progress.emit("Consultando el manifiesto oficial de Permadeath...")
+            request = urllib.request.Request(
+                manifest_url,
+                headers={"User-Agent": "Manesito-Client/0.3.2", "Accept": "application/json"}
+            )
+            with urllib.request.urlopen(request, timeout=20) as response:
+                manifest = json.loads(response.read().decode("utf-8"))
+
+            if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+                raise RuntimeError("El manifiesto del modpack no tiene un formato compatible.")
+            if manifest.get("id") != self.modpack.get("id"):
+                raise RuntimeError("El identificador del manifiesto no coincide con el catálogo.")
+            minecraft = manifest.get("minecraft", {}).get("version")
+            loader = manifest.get("loader", {})
+            if minecraft != "1.16.5" or loader.get("type") != "forge" or loader.get("version") != "36.2.34":
+                raise RuntimeError("Esta versión del instalador solo admite Permadeath 1.16.5 con Forge 36.2.34.")
+
+            distribution = manifest.get("distribution", {})
+            archive_url = distribution.get("download_url", "")
+            archive_name = distribution.get("asset_name", "")
+            expected_sha256 = distribution.get("sha256", "").lower()
+            if (
+                not archive_url.startswith("https://github.com/manesitooox/Manesito-Modpacks/releases/download/")
+                or archive_name != "Permadeath-1.0.0.zip"
+                or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256)
+            ):
+                raise RuntimeError("Los datos de descarga del paquete no son válidos o no son oficiales.")
+
+            downloads_dir = self.instance_dir / "downloads"
+            game_dir = self.instance_dir / "game"
+            downloads_dir.mkdir(parents=True, exist_ok=True)
+            game_dir.mkdir(parents=True, exist_ok=True)
+
+            self.progress.emit("Descargando el paquete oficial de Permadeath...")
+            archive_path = downloads_dir / archive_name
+            actual_sha256, _ = self._download(archive_url, archive_path, timeout=120)
+            if actual_sha256.lower() != expected_sha256:
+                archive_path.unlink(missing_ok=True)
+                raise RuntimeError("La verificación SHA-256 del paquete falló. El archivo descargado fue descartado.")
+
+            self.progress.emit("Aplicando configuraciones y archivos personalizados...")
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                if "manifest.json" not in zf.namelist():
+                    raise RuntimeError("El paquete no contiene el manifiesto de CurseForge esperado.")
+                curseforge_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            if curseforge_manifest.get("minecraft", {}).get("version") != "1.16.5":
+                raise RuntimeError("El manifiesto de CurseForge no corresponde a Minecraft 1.16.5.")
+            extracted_count = self._safe_extract_overrides(archive_path, game_dir)
+            (self.instance_dir / "curseforge-manifest.json").write_text(
+                json.dumps(curseforge_manifest, ensure_ascii=False, indent=2),
+                encoding="utf-8"
+            )
+
+            self.progress.emit("Descargando el instalador oficial de Forge 36.2.34...")
+            forge_installer = downloads_dir / "forge-1.16.5-36.2.34-installer.jar"
+            _, actual_sha1 = self._download(
+                FORGE_1165_36234_INSTALLER_URL,
+                forge_installer,
+                timeout=120
+            )
+            if actual_sha1.lower() != FORGE_1165_36234_INSTALLER_SHA1:
+                forge_installer.unlink(missing_ok=True)
+                raise RuntimeError("La verificación SHA-1 del instalador de Forge falló. El archivo fue descartado.")
+
+            # Forge 1.16.x expects a Minecraft launcher profile file in the target game directory.
+            profiles_file = game_dir / "launcher_profiles.json"
+            if not profiles_file.exists():
+                profiles_file.write_text(
+                    json.dumps({"profiles": {}, "settings": {}, "version": 3}, indent=2),
+                    encoding="utf-8"
+                )
+
+            self.progress.emit("Instalando Minecraft y Forge en la instancia independiente...")
+            result = subprocess.run(
+                [java, "-jar", str(forge_installer), "--installClient", str(game_dir)],
+                cwd=str(downloads_dir),
+                capture_output=True,
+                text=True,
+                timeout=900,
+                check=False
+            )
+            if result.returncode != 0:
+                details = (result.stderr or result.stdout or "Sin detalles del instalador.")[-1800:]
+                raise RuntimeError("El instalador de Forge terminó con un error.\n\n" + details)
+
+            forge_versions = list((game_dir / "versions").glob("*forge*36.2.34*")) if (game_dir / "versions").exists() else []
+            if not forge_versions:
+                raise RuntimeError(
+                    "Forge terminó sin informar errores, pero no encontramos su perfil dentro de la instancia. "
+                    "No marcaremos la instalación como completada."
+                )
+
+            metadata_path = self.instance_dir / "instance.json"
+            metadata = {}
+            if metadata_path.exists():
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except Exception:
+                    metadata = {}
+            metadata.update({
+                "minecraft_version": "1.16.5",
+                "loader": "Forge",
+                "loader_version": "36.2.34",
+                "game_directory": str(game_dir.resolve()),
+                "installation_stage": "forge_installed_mods_pending",
+                "mods_pending": len(curseforge_manifest.get("files", [])),
+                "overrides_extracted": extracted_count
+            })
+            metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=4), encoding="utf-8")
+            self.succeeded.emit({
+                "game_dir": str(game_dir.resolve()),
+                "mods_pending": len(curseforge_manifest.get("files", [])),
+                "overrides_extracted": extracted_count
+            })
+        except Exception as error:
+            self.failed.emit(str(error))
+
 
 class ManesitoWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        icon_path = Path(__file__).parent / "assets" / "manesito_client.ico"
+        self.setWindowIcon(QIcon(str(icon_path)))
         self.config = load_config()
+        self.session_token = None
+        self.account_username = None
         self.setWindowTitle(APP_NAME)
         self.resize(1366, 768)
         self.setMinimumSize(1050, 680)
         self.nav_buttons = []
         self.available_update = None
+        self.modpacks_catalog = []
+        self.modpack_install_worker = None
         self.build_ui()
         self.apply_style()
         self.sync_controls()
@@ -197,6 +542,283 @@ class ManesitoWindow(QMainWindow):
         if callback:
             button.clicked.connect(callback)
         return button
+
+    def show_themed_message(self, icon, title, message):
+        dialog = QMessageBox(self)
+        dialog.setIcon(icon)
+        dialog.setWindowTitle(title)
+        dialog.setText(message)
+        dialog.setStandardButtons(QMessageBox.Ok)
+
+        dialog.setStyleSheet("""
+            QMessageBox {
+                background-color: #0b1711;
+                color: #e8eee9;
+            }
+
+            QMessageBox QLabel {
+                color: #e8eee9;
+                font-size: 10pt;
+                min-width: 280px;
+            }
+
+            QMessageBox QPushButton {
+                background-color: #e34b45;
+                color: white;
+                border: none;
+                border-radius: 5px;
+                padding: 8px 22px;
+                min-width: 70px;
+            }
+
+            QMessageBox QPushButton:hover {
+                background-color: #f05b54;
+            }
+        """)
+
+        dialog.exec()
+
+    def show_themed_warning(self, title, message):
+        self.show_themed_message(
+            QMessageBox.Warning,
+            title,
+            message
+        )
+
+    def open_login(self):
+        visible = self.login_form.isVisible()
+
+        self.register_form.hide()
+        self.register_button.setText("CREAR CUENTA")
+
+        self.login_form.setVisible(not visible)
+
+        if not visible:
+            self.login_username.setFocus()
+            self.login_button.setText("CERRAR")
+        else:
+            self.login_button.setText("INICIAR SESIÓN")
+
+    def open_register(self):
+        visible = self.register_form.isVisible()
+
+        self.login_form.hide()
+        self.login_button.setText("INICIAR SESIÓN")
+
+        self.register_form.setVisible(not visible)
+
+        if not visible:
+            self.register_username.setFocus()
+            self.register_button.setText("CERRAR")
+        else:
+            self.register_button.setText("CREAR CUENTA")
+    def perform_login(self):
+        username = self.login_username.text().strip()
+        password = self.login_password.text()
+
+        if not username or not password:
+            self.show_themed_warning(
+                "Campos incompletos",
+                "Ingresa tu usuario y contraseña."
+            )
+            return
+
+        self.submit_login_button.setEnabled(False)
+        self.submit_login_button.setText("CONECTANDO...")
+
+        try:
+            response = manesito_api_request(
+                "/login",
+                method="POST",
+                data={
+                    "username": username,
+                    "password": password
+                }
+            )
+
+            if (
+                response.get("status") != "success"
+                or not response.get("access_token")
+                or not isinstance(response.get("account"), dict)
+            ):
+                raise RuntimeError("La API devolvió una respuesta no válida.")
+
+            self.session_token = response["access_token"]
+            self.account_username = response["account"]["username"]
+
+            self.account_status.setText(
+                f"Sesión iniciada como {self.account_username}"
+            )
+
+            self.login_password.clear()
+            self.login_form.hide()
+            self.login_button.setText("VER CUENTA")
+            self.logout_button.show()
+            self.register_button.hide()
+
+            self.show_themed_message(
+                QMessageBox.Information,
+                "Bienvenido",
+                f"¡Hola, {self.account_username}!\n"
+                "Has iniciado sesión correctamente."
+            )
+
+        except RuntimeError as error:
+            self.show_themed_warning(
+                "Error de inicio de sesión",
+                str(error)
+            )
+
+        finally:
+            self.submit_login_button.setEnabled(True)
+            self.submit_login_button.setText("INICIAR SESIÓN")
+
+
+    def perform_logout(self):
+        if not self.session_token:
+            return
+
+        try:
+            manesito_api_request(
+                "/logout",
+                method="POST",
+                token=self.session_token
+            )
+
+        except RuntimeError as error:
+            self.show_themed_warning(
+                "Error al cerrar sesión",
+                str(error)
+            )
+            return
+
+        self.session_token = None
+        self.account_username = None
+
+        self.account_status.setText("No has iniciado sesión")
+
+        self.login_button.setText("INICIAR SESIÓN")
+
+        self.logout_button.hide()
+        self.register_button.show()
+
+        self.login_form.hide()
+        self.register_form.hide()
+
+        self.show_themed_message(
+            QMessageBox.Information,
+            "Sesión cerrada",
+            "Has cerrado sesión correctamente."
+        )
+
+    def perform_register(self):
+        username = self.register_username.text().strip()
+        nickname = self.register_nickname.text().strip()
+        password = self.register_password.text()
+        password_confirm = self.register_password_confirm.text()
+
+        if not username or not nickname or not password or not password_confirm:
+            self.show_themed_warning(
+                "Campos incompletos",
+                "Completa todos los campos."
+            )
+            return
+
+        if password != password_confirm:
+            self.show_themed_warning(
+                "Contraseñas diferentes",
+                "Las contraseñas no coinciden."
+            )
+            return
+
+        if not 3 <= len(username) <= 24:
+            self.show_themed_warning(
+                "Usuario inválido",
+                "El usuario debe tener entre 3 y 24 caracteres."
+            )
+            return
+
+        if not 3 <= len(nickname) <= 16:
+            self.show_themed_warning(
+                "Nickname inválido",
+                "El nickname debe tener entre 3 y 16 caracteres."
+            )
+            return
+
+        if not username.replace("_", "").isalnum():
+            self.show_themed_warning(
+                "Usuario inválido",
+                "Solo se permiten letras, números y guion bajo (_)."
+            )
+            return
+
+        if not nickname.replace("_", "").isalnum():
+            self.show_themed_warning(
+                "Nickname inválido",
+                "Solo se permiten letras, números y guion bajo (_)."
+            )
+            return
+
+        if not 12 <= len(password) <= 128:
+            self.show_themed_warning(
+                "Contraseña inválida",
+                "La contraseña debe tener entre 12 y 128 caracteres."
+            )
+            return
+
+        self.submit_register_button.setEnabled(False)
+        self.submit_register_button.setText("CREANDO CUENTA...")
+
+        try:
+            response = manesito_api_request(
+                "/register",
+                method="POST",
+                data={
+                    "username": username,
+                    "nickname": nickname,
+                    "password": password
+                }
+            )
+
+            if (
+                response.get("status") != "success"
+                or not isinstance(response.get("account"), dict)
+            ):
+                raise RuntimeError("La API devolvió una respuesta no válida.")
+
+            if (
+                response["account"].get("username") != username
+                or response["account"].get("nickname") != nickname
+            ):
+                raise RuntimeError("Los datos recibidos de la API no coinciden.")
+
+            self.register_password.clear()
+            self.register_password_confirm.clear()
+
+            self.register_form.hide()
+            self.register_button.setText("CREAR CUENTA")
+
+            self.login_username.setText(username)
+            self.login_password.setFocus()
+            self.login_form.show()
+            self.login_button.setText("CERRAR")
+
+            self.show_themed_message(
+                QMessageBox.Information,
+                "Cuenta creada",
+                "¡Tu cuenta Manesito fue creada correctamente!\n"
+                "Ahora puedes iniciar sesión."
+            )
+
+        except RuntimeError as error:
+            self.show_themed_warning(
+                "Error de registro",
+                str(error)
+            )
+
+        finally:
+            self.submit_register_button.setEnabled(True)
+            self.submit_register_button.setText("CREAR MI CUENTA")
 
     def build_ui(self):
         root = QWidget()
@@ -213,9 +835,22 @@ class ManesitoWindow(QMainWindow):
         side.setContentsMargins(22, 22, 22, 18)
         side.setSpacing(10)
 
-        self.logo = QLabel("◆")
-        self.logo.setObjectName("logoMark")
+        self.logo = QLabel()
         self.logo.setAlignment(Qt.AlignCenter)
+
+        logo_pixmap = QPixmap(
+            str(Path(__file__).parent / "assets" / "manesito_studio_transparente.png")
+        )
+
+        self.logo.setPixmap(
+            logo_pixmap.scaled(
+                160,
+                90,
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation
+            )
+        )
+
         side.addWidget(self.logo)
         brand = QLabel("MANESITO")
         brand.setObjectName("brand")
@@ -231,16 +866,13 @@ class ManesitoWindow(QMainWindow):
         side.addWidget(caption)
 
         self.nav_play = self.nav_button("Jugar")
+        self.nav_modpacks = self.nav_button("Modpacks")
         self.nav_skins = self.nav_button("Skins")
         self.nav_settings = self.nav_button("Ajustes")
-        for btn in (self.nav_play, self.nav_skins, self.nav_settings):
+        for btn in (self.nav_play, self.nav_modpacks, self.nav_skins, self.nav_settings):
             side.addWidget(btn)
         side.addStretch(1)
-        tree = QLabel("✦\n♣")
-        tree.setObjectName("tree")
-        tree.setAlignment(Qt.AlignCenter)
-        side.addWidget(tree)
-        self.install_info = QLabel("MANESITO\n1.20.1\nForge 47.4.10")
+        self.install_info = QLabel("MANESITO\n1.16.5\nForge 36.2.34")
         self.install_info.setObjectName("installInfo")
         self.install_info.setWordWrap(True)
         side.addWidget(self.install_info)
@@ -267,11 +899,12 @@ class ManesitoWindow(QMainWindow):
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_play_page())
+        self.pages.addWidget(self.build_modpacks_page())
         self.pages.addWidget(self.build_skins_page())
         self.pages.addWidget(self.build_settings_page())
         content_layout.addWidget(self.pages, 1)
 
-        self.global_status = QLabel(f"Manesito Client {APP_VERSION}  •  Interfaz en desarrollo")
+        self.global_status = QLabel(f"Manesito Client {APP_VERSION}")
         self.global_status.setObjectName("statusBar")
         content_layout.addWidget(self.global_status)
         outer.addWidget(content, 1)
@@ -294,6 +927,14 @@ class ManesitoWindow(QMainWindow):
         hero = QFrame()
         hero.setObjectName("hero")
         hero.setMinimumHeight(330)
+        background_path = Path(__file__).resolve().parent / "assets" / "play_background.jpg"
+
+        if background_path.exists():
+            hero.setStyleSheet(f"""
+                QFrame#hero {{
+                    border-image: url("{background_path.as_posix()}") 0 0 0 0 stretch stretch;
+                }}
+            """)
         hero_layout = QVBoxLayout(hero)
         hero_layout.setContentsMargins(28, 22, 28, 20)
         hero_layout.setSpacing(8)
@@ -316,13 +957,129 @@ class ManesitoWindow(QMainWindow):
         hero_layout.addStretch(1)
 
         actions = QHBoxLayout()
-        self.skin_shortcut = self.make_button("PERSONALIZAR SKIN", "outlineButton", lambda: self.set_page(1))
+        self.skin_shortcut = self.make_button("PERSONALIZAR SKIN", "outlineButton", lambda: self.set_page(2))
         self.mods_shortcut = self.make_button("CARPETA DE MODS", "outlineButton", self.open_mods_folder)
         actions.addWidget(self.skin_shortcut)
         actions.addWidget(self.mods_shortcut)
         actions.addStretch(1)
         hero_layout.addLayout(actions)
         layout.addWidget(hero)
+
+         # PANEL DE CUENTA MANESITO
+        account_panel = QFrame()
+        account_panel.setObjectName("launchPanel")
+
+        account_layout = QVBoxLayout(account_panel)
+        account_layout.setContentsMargins(20, 12, 20, 12)
+
+        account_header = QHBoxLayout()
+
+        account_info = QVBoxLayout()
+
+        account_title = QLabel("CUENTA MANESITO")
+        account_title.setObjectName("fieldLabel")
+        account_info.addWidget(account_title)
+
+        self.account_status = QLabel("No has iniciado sesión")
+        self.account_status.setObjectName("muted")
+        account_info.addWidget(self.account_status)
+
+        account_header.addLayout(account_info)
+        account_header.addStretch(1)
+        self.register_button = self.make_button(
+            "CREAR CUENTA",
+            "outlineButton",
+            self.open_register
+        )
+        account_header.addWidget(self.register_button)
+
+        self.login_button = self.make_button(
+            "INICIAR SESIÓN",
+            "playButton",
+            self.open_login
+        )
+        account_header.addWidget(self.login_button)
+
+        self.logout_button = self.make_button(
+            "CERRAR SESIÓN",
+            "outlineButton",
+            self.perform_logout
+        )
+        self.logout_button.hide()
+        account_header.addWidget(self.logout_button)
+
+        account_layout.addLayout(account_header)
+
+        self.login_form = QFrame()
+        login_form_layout = QGridLayout(self.login_form)
+
+        self.login_username = QLineEdit()
+        self.login_username.setPlaceholderText("Usuario de Manesito")
+
+        self.login_password = QLineEdit()
+        self.login_password.setPlaceholderText("Contraseña")
+        self.login_password.setEchoMode(QLineEdit.Password)
+
+        login_form_layout.addWidget(QLabel("Usuario:"), 0, 0)
+        login_form_layout.addWidget(self.login_username, 0, 1)
+
+        login_form_layout.addWidget(QLabel("Contraseña:"), 1, 0)
+        login_form_layout.addWidget(self.login_password, 1, 1)
+        self.submit_login_button = self.make_button(
+            "INICIAR SESIÓN",
+            "playButton",
+            self.perform_login
+        )
+
+        login_form_layout.addWidget(
+            self.submit_login_button, 2, 0, 1, 2
+        )
+        self.login_form.hide()
+        account_layout.addWidget(self.login_form)
+
+        self.register_form = QFrame()
+        register_form_layout = QGridLayout(self.register_form)
+
+        self.register_username = QLineEdit()
+        self.register_username.setPlaceholderText("Elige tu usuario Manesito")
+
+        self.register_nickname = QLineEdit()
+        self.register_nickname.setPlaceholderText("Tu nickname de Minecraft")
+
+        self.register_password = QLineEdit()
+        self.register_password.setPlaceholderText("Elige una contraseña")
+        self.register_password.setEchoMode(QLineEdit.Password)
+
+        self.register_password_confirm = QLineEdit()
+        self.register_password_confirm.setPlaceholderText("Repite tu contraseña")
+        self.register_password_confirm.setEchoMode(QLineEdit.Password)
+
+        register_form_layout.addWidget(QLabel("Usuario:"), 0, 0)
+        register_form_layout.addWidget(self.register_username, 0, 1)
+
+        register_form_layout.addWidget(QLabel("Nickname:"), 1, 0)
+        register_form_layout.addWidget(self.register_nickname, 1, 1)
+
+        register_form_layout.addWidget(QLabel("Contraseña:"), 2, 0)
+        register_form_layout.addWidget(self.register_password, 2, 1)
+
+        register_form_layout.addWidget(QLabel("Confirmar contraseña:"), 3, 0)
+        register_form_layout.addWidget(self.register_password_confirm, 3, 1)
+
+        self.submit_register_button = self.make_button(
+            "CREAR MI CUENTA",
+            "playButton",
+            self.perform_register
+        )
+
+        register_form_layout.addWidget(
+            self.submit_register_button, 4, 0, 1, 2
+        )
+
+        self.register_form.hide()
+        account_layout.addWidget(self.register_form)
+
+        layout.addWidget(account_panel)
 
         panel = QFrame()
         panel.setObjectName("launchPanel")
@@ -378,7 +1135,7 @@ class ManesitoWindow(QMainWindow):
         layout.addWidget(panel)
 
         update_row = QHBoxLayout()
-        self.update_status = QLabel(f"Manesito Client {APP_VERSION} · actualizaciones de GitHub")
+        self.update_status = QLabel(f"Manesito Client {APP_VERSION}")
         self.update_status.setObjectName("muted")
         update_row.addWidget(self.update_status, 1)
         self.update_button = self.make_button("INSTALAR ACTUALIZACIÓN", "outlineButton", self.install_available_update)
@@ -387,6 +1144,282 @@ class ManesitoWindow(QMainWindow):
         layout.addLayout(update_row)
         layout.addStretch(1)
         return page
+
+    def build_modpacks_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        intro = QLabel("TU PRÓXIMA AVENTURA COMIENZA AQUÍ")
+        intro.setObjectName("welcome")
+        layout.addWidget(intro)
+
+        title = QLabel("MODPACKS OFICIALES")
+        title.setObjectName("heroName")
+        layout.addWidget(title)
+
+        panel = QFrame()
+        panel.setObjectName("launchPanel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(20, 16, 20, 18)
+        panel_layout.setSpacing(12)
+
+        description = QLabel(
+            "Explora los modpacks publicados por Manesito Studio. "
+            "El catálogo es administrado por el creador del launcher; "
+            "no se pueden importar paquetes externos."
+        )
+        description.setObjectName("muted")
+        description.setWordWrap(True)
+        panel_layout.addWidget(description)
+
+        self.modpacks_status = QLabel(
+            "Pulsa «ACTUALIZAR CATÁLOGO» para consultar los modpacks oficiales."
+        )
+        self.modpacks_status.setObjectName("notice")
+        self.modpacks_status.setWordWrap(True)
+        panel_layout.addWidget(self.modpacks_status)
+
+        self.modpacks_list = QListWidget()
+        self.modpacks_list.setMinimumHeight(220)
+        self.modpacks_list.currentItemChanged.connect(self.show_selected_modpack)
+        panel_layout.addWidget(self.modpacks_list, 1)
+
+        self.modpacks_detail = QLabel(
+            "Selecciona un modpack para consultar sus detalles."
+        )
+        self.modpacks_detail.setObjectName("notice")
+        self.modpacks_detail.setWordWrap(True)
+        panel_layout.addWidget(self.modpacks_detail)
+
+        buttons = QHBoxLayout()
+        self.modpacks_install_button = self.make_button(
+            "INSTALAR",
+            "playButton",
+            self.prepare_modpack_installation
+        )
+        self.modpacks_install_button.setEnabled(False)
+        buttons.addWidget(self.modpacks_install_button)
+
+        buttons.addStretch(1)
+        self.modpacks_refresh_button = self.make_button(
+            "ACTUALIZAR CATÁLOGO",
+            "outlineButton",
+            self.load_modpacks_catalog
+        )
+        buttons.addWidget(self.modpacks_refresh_button)
+        panel_layout.addLayout(buttons)
+
+        layout.addWidget(panel, 1)
+        return page
+
+    def show_selected_modpack(self, current, previous=None):
+        if current is None:
+            self.selected_modpack = None
+            self.modpacks_detail.setText(
+                "Selecciona un modpack para consultar sus detalles."
+            )
+            self.modpacks_install_button.setEnabled(False)
+            return
+
+        modpack = current.data(Qt.UserRole)
+        if not isinstance(modpack, dict):
+            self.selected_modpack = None
+            self.modpacks_install_button.setEnabled(False)
+            return
+
+        self.selected_modpack = modpack
+        status = (
+            "PRELANZAMIENTO"
+            if modpack.get("status") == "prerelease"
+            else "OFICIAL"
+        )
+        description = modpack.get("description", "Sin descripción disponible.")
+        self.modpacks_detail.setText(
+            f"{modpack.get('name', 'Modpack')}  ·  "
+            f"Versión {modpack.get('version', '?')}  ·  {status}\\n"
+            f"{description}"
+        )
+        self.modpacks_install_button.setEnabled(True)
+
+    def prepare_modpack_installation(self):
+        modpack = getattr(self, "selected_modpack", None)
+        if not modpack:
+            return
+
+        modpack_id = modpack.get("id", "")
+        modpack_version = modpack.get("version", "")
+        safe_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ .")
+        if (
+            not isinstance(modpack_id, str)
+            or not isinstance(modpack_version, str)
+            or not modpack_id
+            or not modpack_version
+            or any(char not in safe_chars for char in modpack_id)
+            or any(char not in safe_chars for char in modpack_version)
+            or modpack_id in (".", "..")
+            or modpack_version in (".", "..")
+        ):
+            self.show_themed_message(
+                QMessageBox.Warning,
+                "Modpack no válido",
+                "El identificador o la versión del modpack contienen caracteres no permitidos."
+            )
+            return
+
+        if self.modpack_install_worker and self.modpack_install_worker.isRunning():
+            return
+
+        instance_dir = APP_DIR / "instances" / modpack_id / modpack_version
+        game_dir = instance_dir / "game"
+        try:
+            for directory in (
+                game_dir / "mods", game_dir / "config", game_dir / "resourcepacks",
+                game_dir / "shaderpacks", game_dir / "saves", instance_dir / "downloads"
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
+            metadata = {
+                "id": modpack_id,
+                "name": modpack.get("name", "Modpack"),
+                "version": modpack_version,
+                "status": modpack.get("status", "unknown"),
+                "manifest_url": modpack.get("manifest_url", ""),
+                "release_url": modpack.get("release_url", ""),
+                "game_directory": str(game_dir.resolve()),
+                "installation_stage": "directory_prepared"
+            }
+            (instance_dir / "instance.json").write_text(
+                json.dumps(metadata, ensure_ascii=False, indent=4), encoding="utf-8"
+            )
+        except OSError as error:
+            self.show_themed_message(
+                QMessageBox.Critical,
+                "No se pudo preparar la instalación",
+                f"Manesito Client no pudo crear la carpeta del modpack.\n\nDetalle: {error}"
+            )
+            return
+
+        self.modpacks_install_button.setEnabled(False)
+        self.modpacks_install_button.setText("INSTALANDO...")
+        self.modpacks_status.setText("Preparando la instalación de Permadeath...")
+        self.modpack_install_worker = ModpackInstallWorker(
+            modpack, instance_dir, self.config.get("java_path", "")
+        )
+        self.modpack_install_worker.progress.connect(self.on_modpack_install_progress)
+        self.modpack_install_worker.succeeded.connect(self.on_modpack_install_success)
+        self.modpack_install_worker.failed.connect(self.on_modpack_install_error)
+        self.modpack_install_worker.finished.connect(self.on_modpack_install_finished)
+        self.modpack_install_worker.start()
+
+    def on_modpack_install_progress(self, message):
+        self.modpacks_status.setText(message)
+
+    def on_modpack_install_success(self, result):
+        self.modpacks_status.setText(
+            "Minecraft 1.16.5 y Forge 36.2.34 están instalados. "
+            f"Faltan {result['mods_pending']} mods por descargar."
+        )
+        self.show_themed_message(
+            QMessageBox.Information,
+            "Base de Permadeath instalada",
+            "La instancia independiente ya tiene Minecraft 1.16.5, Forge 36.2.34 "
+            "y sus archivos personalizados.\n\n"
+            f"Mods pendientes: {result['mods_pending']}\n"
+            f"Archivos personalizados aplicados: {result['overrides_extracted']}\n\n"
+            "Todavía no se puede iniciar el modpack: falta resolver y descargar los archivos de mods."
+        )
+
+    def on_modpack_install_error(self, message):
+        self.modpacks_status.setText("No se pudo completar la preparación de Permadeath.")
+        self.show_themed_message(
+            QMessageBox.Warning,
+            "Instalación detenida",
+            message
+        )
+
+    def on_modpack_install_finished(self):
+        self.modpacks_install_button.setEnabled(True)
+        self.modpacks_install_button.setText("REINTENTAR INSTALACIÓN")
+
+    def load_modpacks_catalog(self):
+        self.modpacks_refresh_button.setEnabled(False)
+        self.modpacks_refresh_button.setText("CONSULTANDO...")
+        self.modpacks_status.setText("Conectando con el catálogo oficial de Manesito...")
+        self.modpacks_list.clear()
+        self.selected_modpack = None
+        self.modpacks_detail.setText(
+            "Selecciona un modpack para consultar sus detalles."
+        )
+        self.modpacks_install_button.setEnabled(False)
+        QApplication.processEvents()
+
+        try:
+            request = urllib.request.Request(
+                MODPACKS_CATALOG_URL,
+                headers={
+                    "User-Agent": "Manesito-Client-Modpack-Manager",
+                    "Accept": "application/json"
+                }
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                catalog = json.loads(response.read().decode("utf-8"))
+
+            if not isinstance(catalog, dict) or catalog.get("schema_version") != 1:
+                raise RuntimeError("El catálogo tiene un formato o una versión no compatible.")
+
+            modpacks = catalog.get("modpacks")
+            if not isinstance(modpacks, list):
+                raise RuntimeError("El catálogo no contiene una lista válida de modpacks.")
+
+            official_modpacks = []
+            for modpack in modpacks:
+                if not isinstance(modpack, dict):
+                    continue
+
+                required_fields = ("id", "name", "version", "manifest_url", "release_url")
+                if any(not isinstance(modpack.get(field), str) or not modpack[field].strip()
+                       for field in required_fields):
+                    continue
+
+                # Los borradores no se muestran a los usuarios del launcher.
+                if modpack.get("status") not in ("published", "prerelease"):
+                    continue
+
+                official_modpacks.append(modpack)
+
+            self.modpacks_catalog = official_modpacks
+
+            for modpack in official_modpacks:
+                status = "PRELANZAMIENTO" if modpack.get("status") == "prerelease" else "OFICIAL"
+                description = modpack.get("description", "")
+                item_text = (
+                    f"{modpack['name']}  ·  v{modpack['version']}  ·  {status}"
+                    + (f"\n{description}" if description else "")
+                )
+                item = QListWidgetItem(item_text)
+                item.setData(Qt.UserRole, modpack)
+                self.modpacks_list.addItem(item)
+
+            if official_modpacks:
+                self.modpacks_status.setText(
+                    f"Se encontraron {len(official_modpacks)} modpack(s) en el catálogo oficial."
+                )
+            else:
+                self.modpacks_status.setText(
+                    "El catálogo se conectó correctamente, pero todavía no hay modpacks publicados."
+                )
+
+        except Exception as error:
+            self.modpacks_catalog = []
+            self.modpacks_status.setText(
+                "No se pudo cargar el catálogo. Comprueba tu conexión e inténtalo nuevamente."
+            )
+            print(f"[Manesito Client] Error al cargar modpacks: {error}")
+
+        finally:
+            self.modpacks_refresh_button.setEnabled(True)
+            self.modpacks_refresh_button.setText("ACTUALIZAR CATÁLOGO")
 
     def build_skins_page(self):
         page = QWidget()
@@ -481,10 +1514,47 @@ class ManesitoWindow(QMainWindow):
 
     def build_settings_page(self):
         page = QWidget()
+        page.setStyleSheet("background-color: #0b1711;")
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("""
+            QScrollArea {
+                background-color: #0b1711;
+                border: none;
+            }
+
+            QScrollBar:vertical {
+                background-color: #0b1711;
+                width: 10px;
+                margin: 0;
+            }
+
+            QScrollBar::handle:vertical {
+                background-color: #294536;
+                border-radius: 4px;
+                min-height: 25px;
+            }
+
+            QScrollBar::handle:vertical:hover {
+                background-color: #3b654b;
+            }
+
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {
+                height: 0;
+            }
+        """)
+
+        scroll.viewport().setStyleSheet(
+            "background-color: #0b1711;"
+        )
+
         container = QWidget()
+        container.setStyleSheet(
+            "background-color: #0b1711;"
+        )
         layout = QVBoxLayout(container)
         layout.setContentsMargins(2, 4, 12, 8)
         layout.setSpacing(12)
@@ -568,7 +1638,7 @@ class ManesitoWindow(QMainWindow):
 
     def set_page(self, index):
         self.pages.setCurrentIndex(index)
-        self.page_heading.setText(["JUGAR", "EL VESTIDOR", "CONFIGURACIÓN"][index])
+        self.page_heading.setText(["JUGAR", "MODPACKS", "EL VESTIDOR", "CONFIGURACIÓN"][index])
         for i, button in enumerate(self.nav_buttons):
             button.setChecked(i == index)
 
@@ -587,6 +1657,25 @@ class ManesitoWindow(QMainWindow):
         if skin_file and Path(skin_file).exists():
             self.skin_filename.setText(Path(skin_file).name)
             self.show_skin_file(skin_file)
+        # Restaurar la capa equipada
+        layer_file = self.config.get("layer_file", "")
+
+        if layer_file and Path(layer_file).is_file():
+            layer_name = Path(layer_file).name
+            layer_index = -1
+
+            for i in range(self.layer_list.count()):
+                if self.layer_list.item(i).text() == layer_name:
+                    layer_index = i
+                    break
+
+            if layer_index == -1:
+                self.layer_list.insertItem(1, layer_name)
+                layer_index = 1
+
+            self.layer_list.setCurrentRow(layer_index)
+        else:
+            self.layer_list.setCurrentRow(0)
         self.ram_setting_label.setText(f"Memoria asignada: {self.ram_setting_slider.value()} GB")
         self.update_install_info()
 
@@ -667,15 +1756,23 @@ class ManesitoWindow(QMainWindow):
         #dialogTitle { font-size: 19px; font-weight: bold; }
         """)
 
+
     def launch_placeholder(self):
         self.config["nickname"] = self.nick_input.text().strip() or "Manesito"
         self.config["ram_gb"] = self.ram_slider.value()
         self.config["version"] = MINECRAFT_VERSION
         self.config["loader"] = self.loader_combo.currentText()
+
         save_config(self.config)
-        QMessageBox.information(self, "Motor de Minecraft pendiente",
-            "La interfaz ya guarda tu nick, versión, loader y RAM.\\n\\n"
-            "La instalación y el inicio real de Minecraft (Vanilla/Forge) se implementarán en la siguiente versión.")
+
+        self.show_themed_message(
+            QMessageBox.Information,
+            "Motor de Minecraft pendiente",
+            "La interfaz ya guarda tu nick, versión, loader y RAM.\n\n"
+            "La instalación y el inicio real de Minecraft "
+            "(Vanilla/Forge) se implementarán en la siguiente versión."
+        )
+
 
     def github_latest_release(self):
         if not GITHUB_OWNER.strip():
@@ -745,7 +1842,7 @@ class ManesitoWindow(QMainWindow):
             self.download_and_apply_update(url, version)
         except Exception as exc:
             self.update_status.setText("No se pudo instalar la actualización.")
-            QMessageBox.warning(self, "Actualizador", str(exc))
+            self.show_themed_warning( "Actualizador", str(exc))
             self.update_button.setEnabled(True)
             self.update_button.setText(f"REINTENTAR ACTUALIZACIÓN {version}")
 
@@ -790,7 +1887,7 @@ class ManesitoWindow(QMainWindow):
             "Start-Sleep -Seconds 2; Remove-Item -LiteralPath (Split-Path $source -Parent) -Recurse -Force -ErrorAction SilentlyContinue\n",
             encoding="utf-8"
         )
-        QMessageBox.information(self, "Actualización lista", "La actualización se descargó. Manesito Client se cerrará, aplicará los archivos nuevos y volverá a abrirse.")
+        self.show_themed_message( "Actualización lista", "La actualización se descargó. Manesito Client se cerrará, aplicará los archivos nuevos y volverá a abrirse.")
         import subprocess
         subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         QApplication.quit()
@@ -813,16 +1910,24 @@ class ManesitoWindow(QMainWindow):
             if dialog.exec() != QDialog.Accepted:
                 return
             if not verify_password(dialog.password.text(), saved):
-                QMessageBox.warning(self, "Acceso denegado", "La contraseña no es correcta.")
+                self.show_themed_warning( "Acceso denegado", "La contraseña no es correcta.")
                 return
         self.open_folder(FILES_DIR)
 
     def configure_password(self):
         dialog = PasswordDialog(self, setup=True)
+
         if dialog.exec() == QDialog.Accepted:
-            self.config["files_password"] = password_hash(dialog.password.text())
+            self.config["files_password"] = password_hash(
+                dialog.password.text()
+            )
             save_config(self.config)
-            QMessageBox.information(self, "Clave actualizada", "La clave de Mis archivos se guardó correctamente.")
+
+            self.show_themed_message(
+                QMessageBox.Information,
+                "Clave actualizada",
+                "La clave de Mis archivos se guardó correctamente."
+            )
 
     def open_folder(self, path):
         try:
@@ -833,7 +1938,7 @@ class ManesitoWindow(QMainWindow):
             else:
                 os.system(f'xdg-open "{path}"')
         except Exception as exc:
-            QMessageBox.warning(self, "No se pudo abrir la carpeta", str(exc))
+            self.show_themed_warning( "No se pudo abrir la carpeta", str(exc))
 
     def choose_java(self):
         path, _ = QFileDialog.getOpenFileName(self, "Seleccionar Java", "", "Java (javaw.exe java.exe);;Todos los archivos (*)")
@@ -858,7 +1963,7 @@ class ManesitoWindow(QMainWindow):
             if pixmap.isNull():
                 raise ValueError("No se pudo leer la imagen.")
             if pixmap.size().width() != 64 or pixmap.size().height() not in (64, 32):
-                QMessageBox.warning(self, "Formato no compatible", "La skin debe ser PNG de 64×64 o 64×32 píxeles.")
+                self.show_themed_warning( "Formato no compatible", "La skin debe ser PNG de 64×64 o 64×32 píxeles.")
                 return
             destination = SKINS_DIR / Path(path).name
             if Path(path).resolve() != destination.resolve():
@@ -867,9 +1972,9 @@ class ManesitoWindow(QMainWindow):
             save_config(self.config)
             self.skin_filename.setText(destination.name)
             self.show_skin_file(str(destination))
-            QMessageBox.information(self, "Skin importada", "La imagen se guardó en la biblioteca local de skins.")
+            self.show_themed_message( "Skin importada", "La imagen se guardó en la biblioteca local de skins.")
         except Exception as exc:
-            QMessageBox.warning(self, "No se pudo importar", str(exc))
+            self.show_themed_warning( "No se pudo importar", str(exc))
 
     def show_skin_file(self, path):
         pixmap = QPixmap(path)
@@ -887,32 +1992,73 @@ class ManesitoWindow(QMainWindow):
 
     def apply_skin(self):
         skin = self.config.get("skin_file")
+
         if not skin or not Path(skin).exists():
-            QMessageBox.information(self, "Sin skin", "Primero importa una skin PNG.")
+            self.show_themed_message(
+                QMessageBox.Warning,
+                "Sin skin",
+                "Primero importa una skin PNG."
+            )
             return
-        QMessageBox.information(self, "Skin guardada", "La skin está guardada localmente. Su integración en el perfil del juego se conectará al motor de Minecraft.")
+
+        self.show_themed_message(
+            QMessageBox.Information,
+            "Skin guardada",
+            "La skin está guardada localmente. "
+            "Su integración en el perfil del juego "
+            "se conectará al motor de Minecraft."
+        )
+
 
     def apply_layer(self):
         selected = self.layer_list.currentItem()
+
         if not selected or selected.text() == "Sin capa":
             self.config["layer_file"] = ""
             save_config(self.config)
-            QMessageBox.information(self, "Capa", "Se seleccionó «Sin capa».")
+
+            self.show_themed_message(
+                QMessageBox.Information,
+                "Capa",
+                "Se seleccionó «Sin capa»."
+            )
             return
+
         if selected.text() == "Importar capa local…":
-            path, _ = QFileDialog.getOpenFileName(self, "Importar capa", "", "Imágenes PNG (*.png)")
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Importar capa",
+                "",
+                "Imágenes PNG (*.png)"
+            )
+
             if path:
                 destination = LAYERS_DIR / Path(path).name
                 shutil.copy2(path, destination)
+
                 self.config["layer_file"] = str(destination)
                 save_config(self.config)
+
                 self.layer_list.insertItem(1, destination.name)
                 self.layer_list.setCurrentRow(1)
-                QMessageBox.information(self, "Capa importada", "La capa se guardó localmente. Su integración en el juego se añadirá con el motor.")
+
+                self.show_themed_message(
+                    QMessageBox.Information,
+                    "Capa importada",
+                    "La capa se guardó localmente. "
+                    "Su integración en el juego se añadirá con el motor."
+                )
             return
+
         self.config["layer_file"] = selected.text()
         save_config(self.config)
-        QMessageBox.information(self, "Capa seleccionada", "La selección se guardó localmente.")
+
+        self.show_themed_message(
+            QMessageBox.Information,
+            "Capa seleccionada",
+            "La selección se guardó localmente."
+        )
+
 
     def rotate_preview(self):
         self.global_status.setText("Control de rotación preparado; la vista 3D se integrará en una siguiente etapa.")
@@ -921,11 +2067,22 @@ class ManesitoWindow(QMainWindow):
         self.global_status.setText("Vista previa centrada.")
 
 def main():
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+        "ManesitoStudio.ManesitoClient"
+    )
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+
+    icon_path = Path(__file__).parent / "assets" / "manesito_client.ico"
+    app.setWindowIcon(QIcon(str(icon_path)))
+
     window = ManesitoWindow()
+    window.setWindowIcon(QIcon(str(icon_path)))
     window.show()
+
     sys.exit(app.exec())
+
 
 if __name__ == "__main__":
     main()
